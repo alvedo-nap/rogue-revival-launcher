@@ -1,0 +1,9 @@
+[package]
+name    = "rcserver-relay"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "UDP relay that lets players host matches without opening a port"
+
+# Standard library only: the player launcher builds it too.
+[dependencies]

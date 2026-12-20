@@ -1,0 +1,31 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Roles, dark only: the launcher sits next to a game. The brand colors
+   come from the logo's gradient. Status colors never carry meaning alone:
+   each sits next to an icon and a label. */
+:root {
+  color-scheme: dark;
+  --page: #0c0a12;
+  --surface: #15121e;
+  --raised: #1f1a2c;
+  --ink: #f2f0f7;
+  --ink-2: #a39fb5;
+  --line: rgba(255, 255, 255, 0.08);
+  --accent: #8f80ff;
+  /* Filled buttons: white text stays above 4.5:1 on it. */
+  --accent-fill: #5624e2;
+  --good: #22c55e;
+  --warning: #fbbf24;
+  --critical: #ef4444;
+}
+
+body {
+  @apply bg-page text-ink font-sans antialiased;
+}
+
+/* Columns of numbers align; standalone figures keep proportional digits. */
+.num {
+  font-variant-numeric: tabular-nums;
+}
