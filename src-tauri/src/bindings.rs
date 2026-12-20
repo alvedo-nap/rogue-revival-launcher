@@ -149,7 +149,9 @@ const BINDINGS: &[Binding] = &[
         70,
         "Pickup",
         "ContextualAction",
-        "None,None,Gamepad_FaceButton_Left,None",
+        // DefaultInput.ini maps `PickUp` (a name the game matches whatever
+        // its case) to F.
+        "F,None,Gamepad_FaceButton_Left,None",
     ),
     action(71, "Shop", "Shop", "B,None,Gamepad_DPad_Up,None"),
     action(
@@ -345,7 +347,8 @@ fn custom_mappings(ini: &str, name: &str) -> Option<BTreeMap<String, Node>> {
         let [name, groups] = entry.items() else {
             return None;
         };
-        mappings.insert(name.atom()?.to_string(), groups.clone());
+        // The game matches names whatever their case (`FName`).
+        mappings.insert(name.atom()?.to_ascii_lowercase(), groups.clone());
     }
     Some(mappings)
 }
@@ -353,7 +356,7 @@ fn custom_mappings(ini: &str, name: &str) -> Option<BTreeMap<String, Node>> {
 /// The keys of the custom action `name` for one device (`KBM_Mappings` or
 /// `GP_Mappings`); None when the player did not change them.
 fn action_keys(actions: &BTreeMap<String, Node>, name: &str, device: &str) -> Option<Vec<String>> {
-    let group = actions.get(name)?.field(device)?;
+    let group = actions.get(&name.to_ascii_lowercase())?.field(device)?;
     let mut keys = Vec::new();
     group.keys(&mut keys);
     Some(keys)
@@ -367,7 +370,7 @@ fn axis_keys(
     device: &str,
     scale: f32,
 ) -> Option<Vec<String>> {
-    let group = axes.get(name)?.field(device)?;
+    let group = axes.get(&name.to_ascii_lowercase())?.field(device)?;
     let mut keys = Vec::new();
     // ((-1.000000, (InputAxisKeyMappings=(...))), (1.000000, (...)))
     for entry in group.items() {
@@ -524,7 +527,16 @@ KSCustomAxisKeyMappings=(("MoveForward", (KBM_Mappings=((-1.000000, (InputAxisKe
         let ini = r#"KSCustomActionKeyMappings=(("ContextualAction", (GP_Mappings=((Mapping=(ActionName="ContextualAction",Key=Gamepad_FaceButton_Top))))))"#;
         let profile = profile(ini).unwrap();
         assert_eq!(profile[&26], "R,None,Gamepad_FaceButton_Top,None");
-        assert_eq!(profile[&70], "None,None,Gamepad_FaceButton_Top,None");
+        assert_eq!(profile[&70], "F,None,Gamepad_FaceButton_Top,None");
+    }
+
+    /// The game matches action names whatever their case: a `PickUp` the
+    /// player changed is the interact binding.
+    #[test]
+    fn names_match_whatever_their_case() {
+        let ini = r#"KSCustomActionKeyMappings=(("PickUp", (KBM_Mappings=((Mapping=(ActionName="PickUp",Key=E))))))"#;
+        let profile = profile(ini).unwrap();
+        assert_eq!(profile[&70], "E,None,Gamepad_FaceButton_Left,None");
     }
 
     #[test]
