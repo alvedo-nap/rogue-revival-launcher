@@ -108,9 +108,18 @@ pub fn fetch_info(base: &str) -> Result<Info, String> {
         ureq::Error::Status(code, _) => format!("the server answered with an error ({code})"),
         ureq::Error::Transport(t) => format!("the server cannot be reached ({})", transport_reason(&t)),
     })?;
-    response
-        .into_json::<Info>()
-        .map_err(|_| "this address answers, but it is not an RCPS server".to_string())
+    let info: Info =
+        response.into_json().map_err(|_| "this address answers, but it is not an RCPS server".to_string())?;
+    if !valid_build(&info.game_build) {
+        return Err("the server names a game build that cannot be".to_string());
+    }
+    Ok(info)
+}
+
+/// A build such as "3.6.4948". It goes on the game's command line, which
+/// Unreal reads as one text: a space would let the server add arguments.
+fn valid_build(build: &str) -> bool {
+    (1..=32).contains(&build.len()) && build.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 /// Uploads the key bindings `profile` to the server at `base` for the next
@@ -190,5 +199,15 @@ mod tests {
         assert_eq!(relay_addr("https://203.0.113.7/rcps", 7700).unwrap(), "203.0.113.7:7700".parse().unwrap());
         assert_eq!(relay_addr("http://[2001:db8::1]:8080", 7700).unwrap(), "[2001:db8::1]:7700".parse().unwrap());
         assert!(relay_addr("http://", 7700).is_err());
+    }
+
+    #[test]
+    fn a_build_adds_nothing_to_the_games_command_line() {
+        assert!(valid_build("3.6.4948"));
+        assert!(valid_build("3.6.4948.16"));
+        assert!(!valid_build(""));
+        assert!(!valid_build("3.6.4948 -ExecCmds=quit"));
+        assert!(!valid_build("3.6.4948\" -log"));
+        assert!(!valid_build("../3.6"));
     }
 }

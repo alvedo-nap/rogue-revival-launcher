@@ -4,10 +4,17 @@
 //! open and tells the relay whether the game listens), and gives each player
 //! the relay passes through a socket of its own on this machine, so that the
 //! listen server sees one peer per player.
+//!
+//! A socket keeps the address the PC had when it opened: after a switch from
+//! Wi-Fi to cable, a VPN, a new lease or a router that restarted, nothing
+//! comes through it any more. The agent then goes on through another one, as
+//! the same tunnel (its session) and with the same links: the players of the
+//! match stay, as long as it takes less than the 15 s after which the game
+//! gives a silent player up (`ConnectionTimeout` of its DefaultEngine.ini).
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +30,12 @@ const HELLO_EVERY: Duration = Duration::from_secs(2);
 const CONNECTED: Duration = Duration::from_secs(10);
 /// A player's link without traffic this long is closed.
 const LINK_IDLE: Duration = Duration::from_secs(60);
+/// The relay left a HELLO unanswered: the tunnel moves to the PC's new
+/// address when it has another one.
+const UNANSWERED: Duration = Duration::from_secs(3);
+/// It left two unanswered: the tunnel takes another socket whatever the
+/// address (the router may have a new one outside).
+const SILENT: Duration = Duration::from_secs(5);
 /// How long a blocked receive waits before the thread checks for a stop.
 const POLL: Duration = Duration::from_millis(250);
 
@@ -32,8 +45,8 @@ pub struct Agent {
 }
 
 struct Inner {
-    /// Connected to the relay's tunnel port.
-    socket: UdpSocket,
+    relay: SocketAddr,
+    tunnel: Mutex<Tunnel>,
     session: u64,
     stop: AtomicBool,
     welcomed: Mutex<Option<Instant>>,
@@ -41,6 +54,63 @@ struct Inner {
     listen_port: AtomicU16,
     /// The players' links, by (match port, slot).
     links: Mutex<HashMap<(u16, u16), Arc<Link>>>,
+}
+
+struct Tunnel {
+    /// Connected to the relay's tunnel port.
+    socket: Arc<UdpSocket>,
+    opened: Instant,
+}
+
+impl Tunnel {
+    fn open(relay: SocketAddr) -> io::Result<Tunnel> {
+        let any: IpAddr = match relay {
+            SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        let socket = UdpSocket::bind((any, 0))?;
+        socket.connect(relay)?;
+        socket.set_read_timeout(Some(POLL))?;
+        Ok(Tunnel {
+            socket: Arc::new(socket),
+            opened: Instant::now(),
+        })
+    }
+
+    /// This PC's address on the way to the relay when the socket opened.
+    fn local_ip(&self) -> Option<IpAddr> {
+        self.socket.local_addr().ok().map(|addr| addr.ip())
+    }
+}
+
+impl Inner {
+    fn socket(&self) -> Arc<UdpSocket> {
+        lock(&self.tunnel).socket.clone()
+    }
+
+    /// Opens another socket for the tunnel once the relay stopped answering
+    /// on this one. Without a network none opens: the next HELLO tries again.
+    fn follow_network(&self) {
+        let opened = lock(&self.tunnel).opened;
+        let heard = lock(&self.welcomed).map_or(opened, |at| at.max(opened));
+        let silence = heard.elapsed();
+        if silence < UNANSWERED {
+            return;
+        }
+        let Ok(fresh) = Tunnel::open(self.relay) else {
+            return;
+        };
+        let mut tunnel = lock(&self.tunnel);
+        if reopens(silence, fresh.local_ip() != tunnel.local_ip()) {
+            *tunnel = fresh;
+        }
+    }
+}
+
+/// Whether a tunnel without an answer for `silence` takes another socket;
+/// `moved`: the PC has another address than the one it opened with.
+fn reopens(silence: Duration, moved: bool) -> bool {
+    silence >= if moved { UNANSWERED } else { SILENT }
 }
 
 /// A player's socket, connected to the game's listen server.
@@ -57,18 +127,9 @@ impl Agent {
         relay: SocketAddr,
         listen_port: impl Fn() -> Option<u16> + Send + 'static,
     ) -> io::Result<Agent> {
-        let local: SocketAddr = if relay.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        }
-        .parse()
-        .expect("an address");
-        let socket = UdpSocket::bind(local)?;
-        socket.connect(relay)?;
-        socket.set_read_timeout(Some(POLL))?;
         let inner = Arc::new(Inner {
-            socket,
+            relay,
+            tunnel: Mutex::new(Tunnel::open(relay)?),
             session: random_session(),
             stop: AtomicBool::new(false),
             welcomed: Mutex::new(None),
@@ -81,6 +142,7 @@ impl Agent {
             .spawn(move || {
                 let mut out = Vec::with_capacity(16);
                 while !hello_side.stop.load(Ordering::Relaxed) {
+                    hello_side.follow_network();
                     let port = listen_port().unwrap_or(0);
                     hello_side.listen_port.store(port, Ordering::Relaxed);
                     Msg::Hello {
@@ -88,7 +150,7 @@ impl Agent {
                         listen_port: port,
                     }
                     .encode(&mut out);
-                    let _ = hello_side.socket.send(&out);
+                    let _ = hello_side.socket().send(&out);
                     let said = Instant::now();
                     while said.elapsed() < HELLO_EVERY && !hello_side.stop.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(50));
@@ -145,7 +207,7 @@ fn random_session() -> u64 {
 fn run_tunnel(inner: &Arc<Inner>) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
     while !inner.stop.load(Ordering::Relaxed) {
-        let len = match inner.socket.recv(&mut buf) {
+        let len = match inner.socket().recv(&mut buf) {
             Ok(len) => len,
             Err(e) => {
                 // Timeouts end the wait; anything else (the relay unreachable
@@ -221,7 +283,7 @@ fn run_link(inner: &Inner, port: u16, slot: u16, link: &Arc<Link>) {
                     payload: &buf[..len],
                 }
                 .encode(&mut out);
-                let _ = inner.socket.send(&out);
+                let _ = inner.socket().send(&out);
             }
             // Nothing listens on the port (yet): Windows reports it here.
             Err(e)
@@ -241,5 +303,19 @@ fn run_link(inner: &Inner, port: u16, slot: u16, link: &Arc<Link>) {
         .is_some_and(|current| Arc::ptr_eq(current, link))
     {
         links.remove(&(port, slot));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_tunnel_takes_another_socket_sooner_on_another_network() {
+        let secs = Duration::from_secs;
+        assert!(!reopens(HELLO_EVERY, true), "the next WELCOME is due");
+        assert!(reopens(secs(4), true));
+        assert!(!reopens(secs(4), false), "one HELLO may get lost");
+        assert!(reopens(secs(6), false));
     }
 }

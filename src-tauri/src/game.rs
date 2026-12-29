@@ -4,7 +4,8 @@
 //! The game is started by launch arguments only, the way the EasyAntiCheat
 //! bootstrapper starts it, plus the two that point it at the server:
 //! `-servicediscoveryurl` (the Discovery request) and `-hirezapi` (the base
-//! of the login API). The executable, the hosts file and the certificate
+//! of the login API), and the one that gives it a saved folder of its own
+//! ([`crate::saved`]). The executable, the hosts file and the certificate
 //! store are left untouched.
 
 use std::path::{Path, PathBuf};
@@ -274,6 +275,7 @@ pub fn launch_args(base: &str, build: &str, launch: &Launch) -> Vec<String> {
         "-oss=steam".to_string(),
         "-hirezenv=RETAIL".to_string(),
         "-homedir=RogueCompany".to_string(),
+        crate::saved::launch_arg(),
         // Player data over MCTS, as on the official service.
         "-nomfuncapi".to_string(),
         format!("-servicediscoveryurl={DISCOVERY_URL_PAD}{base}/Discovery/RogueCompany/PC/{build}?sandbox=RETAIL"),
@@ -333,6 +335,7 @@ mod tests {
     fn the_launch_arguments_point_the_game_at_the_server() {
         let args = launch_args("http://203.0.113.7:8080", "3.6.4948", &Launch::default());
         assert!(args.contains(&"-oss=steam".to_string()));
+        assert!(args.contains(&"-saveddirsuffix=RogueRevival".to_string()));
         assert!(args.contains(&"-hirezapi=http://203.0.113.7:8080".to_string()));
         assert!(!args.contains(&"-windowed".to_string()));
         let discovery = args.iter().find_map(|a| a.strip_prefix("-servicediscoveryurl=")).unwrap();

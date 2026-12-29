@@ -51,18 +51,23 @@ struct Tunnel {
 }
 
 impl Tunnel {
+    fn live(&self, now: Instant) -> bool {
+        now.duration_since(self.seen) < TUNNEL_LIVE
+    }
+
     fn live_from(&self, host: IpAddr, now: Instant) -> bool {
-        now.duration_since(self.seen) < TUNNEL_LIVE && self.addr.ip().to_canonical() == host
+        self.live(now) && self.addr.ip().to_canonical() == host
     }
 }
 
 struct Match {
-    /// The host's address, as the server sees it.
+    /// The host's address, as the server saw it when the match opened.
     host: IpAddr,
     last: Instant,
     /// The players' addresses; a player's slot is its index.
     players: Vec<SocketAddr>,
-    /// The tunnel that answered for this match: it keeps it while live.
+    /// The tunnel that answered for this match: it keeps it while live, also
+    /// from another address (the host changed network).
     tunnel: Option<u64>,
 }
 
@@ -195,7 +200,7 @@ impl State {
         let tunnel = m
             .tunnel
             .and_then(|session| self.tunnels.get(&session))
-            .filter(|t| t.live_from(host, now))
+            .filter(|t| t.live(now))
             .or_else(|| {
                 self.tunnels
                     .values()
@@ -218,11 +223,11 @@ impl State {
     ) -> Option<(usize, SocketAddr)> {
         let index = ports.iter().position(|(p, _)| *p == port)?;
         let m = self.matches[index].as_mut()?;
-        // Only a live tunnel from the match's host answers for it.
-        let (&session, _) = self
-            .tunnels
-            .iter()
-            .find(|(_, t)| t.addr == from && t.live_from(m.host, now))?;
+        // Only the match's tunnel, or a live one from its host, answers for it.
+        let (&session, _) = self.tunnels.iter().find(|(&session, t)| {
+            t.addr == from
+                && (t.live_from(m.host, now) || (m.tunnel == Some(session) && t.live(now)))
+        })?;
         let player = *m.players.get(usize::from(slot))?;
         m.tunnel = Some(session);
         m.last = now;
@@ -324,6 +329,7 @@ fn run_match_port(inner: &Inner, index: usize) {
 mod tests {
     use super::*;
     use crate::Agent;
+    use std::sync::mpsc::{sync_channel, SyncSender, TryRecvError};
 
     const LOCAL: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 
@@ -415,6 +421,148 @@ mod tests {
         // And the first player's link still works.
         player.send_to(b"again", (LOCAL, port)).unwrap();
         assert_eq!(recv(&game), (b"again".to_vec(), peer));
+    }
+
+    /// The host's router: it passes the agent's datagrams on to the relay from
+    /// its own address, and the answers back. On another network it has
+    /// another address, and nothing comes through what was open before.
+    struct Router {
+        inside: SocketAddr,
+        change: SyncSender<()>,
+    }
+
+    impl Router {
+        fn start(relay: &Relay) -> Router {
+            let inside = UdpSocket::bind(any()).unwrap();
+            let outside = [[127, 0, 0, 1], [127, 0, 0, 2]].map(|ip| {
+                let socket = UdpSocket::bind((IpAddr::from(ip), 0)).unwrap();
+                socket.connect((LOCAL, relay.tunnel_port())).unwrap();
+                socket.set_nonblocking(true).unwrap();
+                socket
+            });
+            inside
+                .set_read_timeout(Some(Duration::from_millis(5)))
+                .unwrap();
+            let (change, changed) = sync_channel(0);
+            let router = Router {
+                inside: inside.local_addr().unwrap(),
+                change,
+            };
+            std::thread::spawn(move || {
+                let mut agents: [Option<SocketAddr>; 2] = [None; 2];
+                let mut network = 0;
+                let mut buf = vec![0u8; MAX_DATAGRAM];
+                loop {
+                    match changed.try_recv() {
+                        Ok(()) => network = 1,
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => return,
+                    }
+                    if let Ok((len, from)) = inside.recv_from(&mut buf) {
+                        if network == 0 || agents[0] != Some(from) {
+                            agents[network] = Some(from);
+                            let _ = outside[network].send(&buf[..len]);
+                        }
+                    }
+                    while let Ok(len) = outside[network].recv(&mut buf) {
+                        if let Some(agent) = agents[network] {
+                            let _ = inside.send_to(&buf[..len], agent);
+                        }
+                    }
+                }
+            });
+            router
+        }
+
+        /// Returns once the old network is gone.
+        fn change_network(&self) {
+            self.change.send(()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_host_that_changes_network_keeps_its_players() {
+        let relay = Relay::start(any(), &[any()]).unwrap();
+        let router = Router::start(&relay);
+        let game = socket();
+        let game_port = game.local_addr().unwrap().port();
+        let agent = Agent::start(router.inside, move || Some(game_port)).unwrap();
+        wait_until("the WELCOME", || agent.connected());
+        let port = relay.open(LOCAL).expect("a live tunnel from the host");
+        let player = socket();
+        player.send_to(b"join", (LOCAL, port)).unwrap();
+        let (_, peer) = recv(&game);
+        game.send_to(b"welcome", peer).unwrap();
+        assert_eq!(recv(&player).0, b"welcome");
+
+        // The player goes on sending, as a game does.
+        router.change_network();
+        let start = Instant::now();
+        game.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let (len, from) = loop {
+            // The game gives a silent player up after this long.
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "the host is lost"
+            );
+            player.send_to(b"still here", (LOCAL, port)).unwrap();
+            if let Ok(received) = game.recv_from(&mut buf) {
+                break received;
+            }
+        };
+        assert_eq!(&buf[..len], b"still here");
+        assert_eq!(from, peer, "the same player for the listen server");
+        game.send_to(b"me too", peer).unwrap();
+        assert_eq!(recv(&player).0, b"me too");
+    }
+
+    #[test]
+    fn a_match_follows_its_tunnel_to_another_address() {
+        let relay = Relay::start(any(), &[any()]).unwrap();
+        let from = |ip: [u8; 4], session| {
+            let tunnel = UdpSocket::bind((IpAddr::from(ip), 0)).unwrap();
+            tunnel
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            hello(&relay, &tunnel, session, 7777);
+            tunnel
+        };
+        let answer = |tunnel: &UdpSocket, port, payload: &[u8]| {
+            let mut data = Vec::new();
+            Msg::Data {
+                port,
+                slot: 0,
+                payload,
+            }
+            .encode(&mut data);
+            tunnel.send_to(&data, (LOCAL, relay.tunnel_port())).unwrap();
+        };
+        let before = from([127, 0, 0, 1], 1);
+        let port = relay.open(LOCAL).unwrap();
+        let player = socket();
+        player.send_to(b"join", (LOCAL, port)).unwrap();
+        recv(&before);
+        answer(&before, port, b"welcome");
+        assert_eq!(recv(&player).0, b"welcome");
+
+        // The same launcher from another address, and somebody else's.
+        let after = from([127, 0, 0, 2], 1);
+        let other = from([127, 0, 0, 3], 2);
+        answer(&other, port, b"spoofed");
+        player.send_to(b"still here", (LOCAL, port)).unwrap();
+        let (got, _) = recv(&after);
+        assert_eq!(
+            Msg::decode(&got),
+            Some(Msg::Data {
+                port,
+                slot: 0,
+                payload: b"still here"
+            })
+        );
+        answer(&after, port, b"me too");
+        assert_eq!(recv(&player).0, b"me too");
     }
 
     #[test]

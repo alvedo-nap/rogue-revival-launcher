@@ -68,6 +68,7 @@ export function useLauncher() {
   const contentRef = useRef(content);
   contentRef.current = content;
   const downloadingRef = useRef(false);
+  const recheckRef = useRef<() => void>(() => {});
   /** The content update last announced (auto-download off). */
   const announcedRef = useRef<string | null>(null);
   const toastId = useRef(0);
@@ -232,7 +233,7 @@ export function useLauncher() {
       const update = before?.cached?.downloaded_at != null;
       setContent((c) => ({ ...c, error: null, progress: { received: 0, total: before?.manifest?.size ?? 0 } }));
       try {
-        const state = await ipc.downloadContent(gamePathRef.current, target);
+        const state = await ipc.downloadContent(target);
         if (serverRef.current !== target) return;
         // Play may have fetched it meanwhile: news only if this changed something.
         const changed = !before?.cached?.current && !!state.cached?.current;
@@ -246,10 +247,16 @@ export function useLauncher() {
           toast("good", "The server's content was downloaded");
         }
       } catch (e) {
+        if (serverRef.current !== target) return;
         setContent((c) => ({ ...c, progress: null, error: ipc.message(e) }));
         if (toastErrors) toast("critical", ipc.message(e));
       } finally {
         downloadingRef.current = false;
+        // Another server was picked meanwhile: its own content waited.
+        if (serverRef.current !== target) {
+          setContent((c) => ({ ...c, progress: null }));
+          recheckRef.current();
+        }
       }
     },
     [flash, toast],
@@ -261,7 +268,7 @@ export function useLauncher() {
     if (!target) return false;
     setContent((c) => ({ ...c, checking: true }));
     try {
-      const state = await ipc.contentState(gamePathRef.current, target);
+      const state = await ipc.contentState(target);
       if (serverRef.current !== target) return false;
       setContent((c) => ({ ...c, state, checking: false, error: null }));
       if (!state.manifest || state.cached?.current) return true;
@@ -280,6 +287,8 @@ export function useLauncher() {
       return false;
     }
   }, [download, flash, toast]);
+
+  recheckRef.current = refreshContent;
 
   // The server's content: at selection, every 5 minutes, and when the
   // player comes back to the launcher.

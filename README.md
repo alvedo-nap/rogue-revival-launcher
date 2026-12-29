@@ -13,8 +13,14 @@ Steam as usual.
   GitHub releases. The launcher also tells you when a newer version is out.
 
 While the game runs, the launcher keeps a tunnel to the server's relay, so
-the matches you host need no open port. The server's content pak (its new
-items) is the one file it adds to the game, and only while the game runs.
+the matches you host need no open port.
+
+The server's content pak (its new items) is checked against the server
+owner's signature, then goes in `%LOCALAPPDATA%\RogueCompany\Saved_RogueRevival`,
+a folder only the games this launcher starts read: the official game never
+loads it. Your settings and key bindings stay the same in both. Versions before
+0.2.0 put it in the game's own folder: the launcher removes what they left
+there as soon as it opens (once the game is closed).
 
 ## Build
 
@@ -27,7 +33,8 @@ npm run tauri build -- --no-bundle   # src-tauri/target/release/rogue-revival.ex
 cd src-tauri && cargo test           # tests
 ```
 
-`src-tauri/relay` is the relay tunnel shared with the server.
+`src-tauri/relay` (the relay tunnel) and `src-tauri/signing` (the content
+pak's signature) are shared with the server.
 
 ## Release
 

@@ -11,9 +11,10 @@
 //! | 3 `DATA` | both ways | match port `u16`, player slot `u16`, one game datagram |
 //!
 //! The session is a random number the agent draws at start: it names the
-//! tunnel even if the host's router gives it a new outside address. A DATA
-//! from the relay carries what the player in `slot` of the match on `port`
-//! sent; a DATA from the agent carries what the listen server answered them.
+//! tunnel even if the host's router gives it a new outside address, or the
+//! agent opens another socket on another network. A DATA from the relay
+//! carries what the player in `slot` of the match on `port` sent; a DATA from
+//! the agent carries what the listen server answered them.
 
 /// The first bytes of every tunnel message (protocol version 1).
 pub const MAGIC: [u8; 4] = *b"RCR1";

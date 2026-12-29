@@ -14,6 +14,7 @@
 //! A binding's string is `"KBM1,KBM2,GP1,GP2"`: two keyboard and mouse keys,
 //! then two gamepad keys, `None` for an empty slot.
 
+use crate::saved;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -202,10 +203,9 @@ const BINDINGS: &[Binding] = &[
     ),
 ];
 
-/// The game's Input.ini (`-homedir=RogueCompany`).
-pub fn input_ini() -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(local).join(r"RogueCompany\Saved\Config\WindowsNoEditor\Input.ini"))
+/// The game's Input.ini.
+fn input_ini() -> Option<PathBuf> {
+    Some(saved::find(&saved::game_data()?, r"Config\WindowsNoEditor\Input.ini"))
 }
 
 /// The profile of the player's Input.ini: the string of every binding; None

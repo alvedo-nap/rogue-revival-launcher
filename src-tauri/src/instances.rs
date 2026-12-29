@@ -2,6 +2,7 @@
 //! launcher restarted while it runs still knows it, and the time played on
 //! each server adds up.
 
+use crate::files;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -47,7 +48,7 @@ pub fn load<T: Default + serde::de::DeserializeOwned>(file: &Path) -> T {
 
 pub fn save<T: Serialize + ?Sized>(file: &Path, value: &T) {
     if let Ok(text) = serde_json::to_string_pretty(value) {
-        let _ = std::fs::write(file, text);
+        let _ = files::replace(file, &text);
     }
 }
 

@@ -3,12 +3,15 @@
 //! certificate, no administrator rights. While a game runs, it keeps a
 //! tunnel to the server's relay, through which the other players join the
 //! matches this player hosts: no port to open. The server's content pak
-//! (its new items) is the one file it adds to the game, while games run.
+//! (its new items) goes in a folder only the games it starts read
+//! ([`saved`]): the game's own install is left as it is.
 
 mod bindings;
 mod content;
+mod files;
 mod game;
 mod instances;
+mod saved;
 mod server;
 mod updates;
 
@@ -17,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 use tauri::{Emitter, Manager};
 
 /// The tunnel to the server's relay, from the first Play until the last
@@ -25,20 +28,13 @@ use tauri::{Emitter, Manager};
 static TUNNEL: Mutex<Option<Tunnel>> = Mutex::new(None);
 
 struct Tunnel {
+    /// It follows the PC from one network to another by itself.
     agent: rcserver_relay::Agent,
     /// The relay it reaches.
     relay: SocketAddr,
     /// The last Play that used it.
     started: Instant,
 }
-
-/// The game takes this long at most to show up in the process list after
-/// Play; a tunnel older than that without a game is closed.
-const GAME_START: Duration = Duration::from_secs(30);
-
-/// When Play last installed the content pak: until the game shows up, the
-/// pak stays.
-static CONTENT_INSTALLED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// The games the launcher started (loaded from `instances.json` on first use).
 static TRACKED: Mutex<Option<Vec<Instance>>> = Mutex::new(None);
@@ -111,7 +107,7 @@ fn load_settings(app: tauri::AppHandle) -> Settings {
 #[tauri::command]
 fn save_settings(app: tauri::AppHandle, settings: Settings) -> Result<(), String> {
     let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    std::fs::write(config_file(&app, "settings.json")?, text).map_err(|e| e.to_string())
+    files::replace(&config_file(&app, "settings.json")?, &text).map_err(|e| e.to_string())
 }
 
 /// The state Play depends on.
@@ -140,10 +136,11 @@ struct RelayStatus {
     players: usize,
 }
 
-/// The tunnel's state, after closing it if its games are gone.
+/// The tunnel's state, after closing it if its games are gone (or none
+/// started in time).
 fn relay_status(game_running: bool) -> Option<RelayStatus> {
     let mut tunnel = TUNNEL.lock().unwrap_or_else(|e| e.into_inner());
-    if !game_running && tunnel.as_ref().is_some_and(|t| t.started.elapsed() > GAME_START) {
+    if !game_running && tunnel.as_ref().is_some_and(|t| t.started.elapsed() > content::GAME_START) {
         *tunnel = None;
     }
     tunnel.as_ref().map(|t| RelayStatus {
@@ -163,7 +160,7 @@ fn running_games(app: &tauri::AppHandle, processes: &[(u32, String)]) -> Vec<Run
     let file = config_file(app, "instances.json").ok();
     let mut tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
     let tracked = tracked.get_or_insert_with(|| load_tracked(file.as_deref()));
-    let now = now_secs();
+    let now = content::now_secs();
     let (running, closed) = instances::reconcile(tracked, &game::game_pids(processes), now);
     if !closed.is_empty() {
         if let Ok(playtime_file) = config_file(app, "playtime.json") {
@@ -249,7 +246,10 @@ async fn status(app: tauri::AppHandle, game_path: Option<String>) -> Status {
         let games = running_games(&app, &processes);
         let exe = game_exe(game_path.as_deref());
         if games.is_empty() {
-            remove_content(exe.as_deref());
+            // What the launcher left there before 0.2.0.
+            if let Some(paks) = exe.as_deref().and_then(content::paks_dir) {
+                content::remove_old(&paks);
+            }
         }
         Status {
             exe: exe.map(|exe| exe.display().to_string()),
@@ -302,19 +302,6 @@ fn start_steam() -> Result<(), String> {
     game::start_steam()
 }
 
-/// Removes the session's content pak once the games are gone (or none
-/// started, after GAME_START).
-fn remove_content(exe: Option<&Path>) {
-    let mut installed = CONTENT_INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
-    if installed.is_some_and(|at| at.elapsed() <= GAME_START) {
-        return;
-    }
-    *installed = None;
-    if let Some(paks) = exe.and_then(content::paks_dir) {
-        content::uninstall(&paks);
-    }
-}
-
 /// How far a content download got.
 #[derive(Clone, Serialize)]
 struct Progress {
@@ -330,10 +317,6 @@ fn fetch_pak(app: &tauri::AppHandle, base: &str, manifest: &content::Manifest) -
     content::cached(&cache, base, manifest, |received, total| {
         let _ = app.emit("content-progress", Progress { received, total });
     })
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// Starts the game against the server at `address`; its process id.
@@ -352,17 +335,11 @@ async fn play(app: tauri::AppHandle, game_path: Option<String>, address: String)
             return Err(refusal);
         }
         let info = server::fetch_info(&base)?;
-        // The server's new items, while games run.
         let paks = content::paks_dir(&exe).ok_or("bad game path")?;
-        match content::fetch_manifest(&base)? {
-            Some(manifest) => {
-                let pak = fetch_pak(&app, &base, &manifest)?;
-                content::install(&paks, &pak)?;
-                *CONTENT_INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-            }
-            None if running.is_empty() => content::uninstall(&paks),
-            None => {}
-        }
+        let pak = match content::fetch_manifest(&base)? {
+            Some(manifest) => Some(fetch_pak(&app, &base, &manifest)?),
+            None => None,
+        };
         // The tunnel first, so the relay knows it by the time a game hosts.
         // Without it the game still plays; only the matches this player
         // hosts would need their port open.
@@ -381,12 +358,21 @@ async fn play(app: tauri::AppHandle, game_path: Option<String>, address: String)
                 }
             }
         }
+        let game_data = saved::game_data().ok_or("the game's settings folder was not found")?;
+        saved::prepare(&game_data).map_err(|e| format!("the game's settings folder could not be made ({e})"))?;
         // The key bindings of the player's Input.ini, which the game would
         // otherwise reset to the server's profile.
         let bindings = bindings::read().and_then(|profile| server::post_bindings(&base, &profile));
+        // The server's new items.
+        let session = saved::paks(&game_data);
+        match &pak {
+            Some(pak) => content::install(&session, &paks, pak)?,
+            None => content::uninstall(&session),
+        }
+        content::remove_old(&paks);
         let launch = game::Launch { bindings };
         let pid = game::launch(&exe, &base, &info.game_build, &launch)?;
-        let now = now_secs();
+        let now = content::now_secs();
         track(&app, Instance { pid, server: base, name: info.name.clone(), started_at: now, last_seen: now });
         Ok(pid)
     })
@@ -409,31 +395,29 @@ struct ContentState {
     manifest: Option<content::Manifest>,
     /// The launcher's copy of it.
     cached: Option<content::Cached>,
-    /// The copy in the game's folder (there while games run): none when
-    /// there is none, else whether it is the server's.
+    /// The copy the launcher's running game reads: none when none runs, else
+    /// whether it is the server's.
     installed: Option<bool>,
 }
 
-fn content_state_of(
-    app: &tauri::AppHandle,
-    game_path: Option<&str>,
-    manifest: Option<content::Manifest>,
-) -> Result<ContentState, String> {
+fn content_state_of(app: &tauri::AppHandle, manifest: Option<content::Manifest>) -> Result<ContentState, String> {
     let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
-    let paks = game_exe(game_path).and_then(|exe| content::paks_dir(&exe));
+    // The launcher's own game: the others do not read that folder.
+    let playing = running_games(app, &game::process_list()).iter().any(|game| game.instance.is_some());
+    let session = saved::game_data().filter(|_| playing).map(|data| saved::paks(&data));
     Ok(ContentState {
         cached: manifest.as_ref().map(|m| content::cached_state(&cache, m)),
-        installed: manifest.as_ref().zip(paks).and_then(|(m, paks)| content::installed_state(&paks, m)),
+        installed: manifest.as_ref().zip(session).and_then(|(m, dir)| content::installed_state(&dir, m)),
         manifest,
     })
 }
 
 #[tauri::command]
-async fn content_state(app: tauri::AppHandle, game_path: Option<String>, address: String) -> Result<ContentState, String> {
+async fn content_state(app: tauri::AppHandle, address: String) -> Result<ContentState, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = server::base_url(&address)?;
         let manifest = content::fetch_manifest(&base)?;
-        content_state_of(&app, game_path.as_deref(), manifest)
+        content_state_of(&app, manifest)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -442,18 +426,14 @@ async fn content_state(app: tauri::AppHandle, game_path: Option<String>, address
 /// Downloads the server's content pak into the launcher's cache (the
 /// window hears `content-progress`); the games get it at their next start.
 #[tauri::command]
-async fn download_content(
-    app: tauri::AppHandle,
-    game_path: Option<String>,
-    address: String,
-) -> Result<ContentState, String> {
+async fn download_content(app: tauri::AppHandle, address: String) -> Result<ContentState, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = server::base_url(&address)?;
         let manifest = content::fetch_manifest(&base)?;
         if let Some(manifest) = &manifest {
             fetch_pak(&app, &base, manifest)?;
         }
-        content_state_of(&app, game_path.as_deref(), manifest)
+        content_state_of(&app, manifest)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -464,8 +444,8 @@ async fn download_content(
 #[tauri::command]
 fn open_folder(app: tauri::AppHandle, which: String, game_path: Option<String>) -> Result<(), String> {
     let folder = match which.as_str() {
-        "logs" => std::env::var_os("LOCALAPPDATA")
-            .map(|local| PathBuf::from(local).join(r"RogueCompany\Saved\Logs"))
+        "logs" => saved::game_data()
+            .map(|data| saved::find(&data, "Logs"))
             .ok_or("the logs folder cannot be found")?,
         "game" => game_exe(game_path.as_deref())
             .and_then(|exe| Some(exe.parent()?.parent()?.parent()?.parent()?.to_path_buf()))
@@ -476,7 +456,10 @@ fn open_folder(app: tauri::AppHandle, which: String, game_path: Option<String>) 
     if !folder.is_dir() {
         return Err(format!("{} does not exist yet", folder.display()));
     }
-    std::process::Command::new("explorer")
+    // By its path: by its name alone, an explorer.exe next to the launcher
+    // (the Downloads folder) would start instead.
+    let explorer = std::env::var_os("SystemRoot").map_or_else(|| "explorer".into(), |dir| PathBuf::from(dir).join("explorer.exe"));
+    std::process::Command::new(explorer)
         .arg(&folder)
         .spawn()
         .map(|_| ())
@@ -486,6 +469,14 @@ fn open_folder(app: tauri::AppHandle, which: String, game_path: Option<String>) 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Opened twice: the first window comes to the front. Two launchers
+        // would write over each other's settings and games.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _dir| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![

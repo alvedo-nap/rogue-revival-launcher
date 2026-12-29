@@ -75,8 +75,8 @@ export type ContentState = {
   manifest: Manifest | null;
   /** The launcher's copy of it. */
   cached: { current: boolean; downloaded_at: number | null } | null;
-  /** The copy in the game's folder (there while the game runs): null when
-   * there is none, else whether it is the server's. */
+  /** The copy the launcher's running game reads: null when none runs, else
+   * whether it is the server's. */
   installed: boolean | null;
 };
 
@@ -125,10 +125,8 @@ export const checkServer = (address: string) => invoke<ServerCheck>("check_serve
 export const startSteam = () => invoke<void>("start_steam");
 export const play = (gamePath: string | null, address: string) => invoke<number>("play", { gamePath, address });
 export const stopGame = (pid: number) => invoke<void>("stop_game", { pid });
-export const contentState = (gamePath: string | null, address: string) =>
-  invoke<ContentState>("content_state", { gamePath, address });
-export const downloadContent = (gamePath: string | null, address: string) =>
-  invoke<ContentState>("download_content", { gamePath, address });
+export const contentState = (address: string) => invoke<ContentState>("content_state", { address });
+export const downloadContent = (address: string) => invoke<ContentState>("download_content", { address });
 export const openFolder = (which: Folder, gamePath: string | null) => invoke<void>("open_folder", { which, gamePath });
 export const playtime = () => invoke<PlayedOn[]>("playtime");
 export const checkUpdates = () => invoke<Updates>("check_updates");
