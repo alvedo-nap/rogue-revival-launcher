@@ -22,6 +22,14 @@ loads it. Your settings and key bindings stay the same in both. Versions before
 0.2.0 put it in the game's own folder: the launcher removes what they left
 there as soon as it opens (once the game is closed).
 
+A server can have an anti-cheat, a program of its own whose source is not
+public. The launcher downloads it from the server at Play, refuses it without
+the server owner's signature, and lets it start the game. It has no driver,
+installs nothing, asks for no administrator rights and closes with the game.
+The game then runs without the mods of your install, which stay where they are
+for the official servers: they are left out of a temporary folder next to the
+game, made of links to its files (it takes no disk space).
+
 ## Build
 
 Needs Node 20+, Rust and the [Tauri prerequisites](https://tauri.app/start/prerequisites/).
@@ -33,8 +41,8 @@ npm run tauri build -- --no-bundle   # src-tauri/target/release/rogue-revival.ex
 cd src-tauri && cargo test           # tests
 ```
 
-`src-tauri/relay` (the relay tunnel) and `src-tauri/signing` (the content
-pak's signature) are shared with the server.
+`src-tauri/relay` (the relay tunnel) and `src-tauri/signing` (the signature
+of what the server hands out) are shared with the server.
 
 ## Release
 

@@ -16,6 +16,9 @@ pub const PUBLIC_KEY: [u8; 32] = [
 /// The [`File::kind`] of the content pak.
 pub const CONTENT_PAK: &str = "content-pak";
 
+/// The [`File::kind`] of the anti-cheat.
+pub const ANTI_CHEAT: &str = "anti-cheat";
+
 /// What a signature says of a file.
 #[derive(Debug, Clone, Copy)]
 pub struct File<'a> {

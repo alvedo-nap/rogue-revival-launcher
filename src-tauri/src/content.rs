@@ -6,8 +6,9 @@
 //!
 //! The pak has to carry the operator's signature (`rcserver_signing`): the
 //! launcher takes no other, whatever the server or somebody on the way says.
+//! The server's anti-cheat ([`crate::anticheat`]) comes the same way.
 
-use rcserver_signing::{verify, File, CONTENT_PAK};
+use rcserver_signing::{verify, File, ANTI_CHEAT, CONTENT_PAK};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -28,6 +29,35 @@ fn key() -> [u8; 32] {
     rcserver_signing::PUBLIC_KEY
 }
 
+/// Something the server hands out: what it is under `GET /rcps/<path>`, its
+/// bytes under `GET /rcps/<path>/<name>`.
+pub struct Source {
+    path: &'static str,
+    /// What its signature is for.
+    kind: &'static str,
+    extension: &'static str,
+    /// In the messages.
+    what: &'static str,
+    /// The largest one the launcher takes: rcserver hands out no larger one.
+    max: u64,
+}
+
+pub const PAK: Source = Source {
+    path: "content",
+    kind: CONTENT_PAK,
+    extension: ".pak",
+    what: "content pak",
+    max: 256 * 1024 * 1024,
+};
+
+pub const PROGRAM: Source = Source {
+    path: "anticheat",
+    kind: ANTI_CHEAT,
+    extension: ".exe",
+    what: "anti-cheat",
+    max: 32 * 1024 * 1024,
+};
+
 /// What `GET /rcps/content` answers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
@@ -40,49 +70,49 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    fn signed(&self) -> bool {
-        let file = File { kind: CONTENT_PAK, name: &self.name, size: self.size, sha256: &self.sha256 };
+    fn signed(&self, kind: &str) -> bool {
+        let file = File { kind, name: &self.name, size: self.size, sha256: &self.sha256 };
         self.signature.as_deref().is_some_and(|signature| verify(&key(), &file, signature))
     }
 }
-
-/// The largest pak the launcher takes: rcserver hands out no larger one.
-const MAX_PAK: u64 = 256 * 1024 * 1024;
 
 /// A download that receives nothing for this long has failed (the PC slept,
 /// its network changed): waiting longer would hold Play.
 const STALLED: Duration = Duration::from_secs(20);
 
-/// The content pak the server at `base` hands out; none: it has none.
-pub fn fetch_manifest(base: &str) -> Result<Option<Manifest>, String> {
+/// The `source` the server at `base` hands out; none: it has none.
+pub fn fetch_manifest(source: &Source, base: &str) -> Result<Option<Manifest>, String> {
+    let what = source.what;
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(8))
         .build();
-    match agent.get(&format!("{base}/rcps/content")).call() {
+    match agent.get(&format!("{base}/rcps/{}", source.path)).call() {
         Ok(response) => {
             let manifest: Manifest = response
                 .into_json()
-                .map_err(|_| "the server's content list is unreadable".to_string())?;
-            let plain = manifest.name.ends_with(".pak")
+                .map_err(|_| format!("the server's {what} is unreadable"))?;
+            let plain = manifest.name.ends_with(source.extension)
                 && manifest
                     .name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
             if !plain {
-                return Err("the server's content pak has a bad name".into());
+                return Err(format!("the server's {what} has a bad name"));
             }
-            if manifest.size > MAX_PAK {
-                return Err("the server's content pak is too large".into());
+            if manifest.size > source.max {
+                return Err(format!("the server's {what} is too large"));
             }
-            if !manifest.signed() {
-                return Err("the server's content pak does not have the server owner's signature: the launcher refuses it".into());
+            if !manifest.signed(source.kind) {
+                return Err(format!(
+                    "the server's {what} does not have the server owner's signature: the launcher refuses it"
+                ));
             }
             Ok(Some(manifest))
         }
         // An older server, or none uploaded.
         Err(ureq::Error::Status(404, _)) => Ok(None),
-        Err(e) => Err(format!("the server's content list cannot be read ({e})")),
+        Err(e) => Err(format!("the server's {what} cannot be read ({e})")),
     }
 }
 
@@ -138,9 +168,10 @@ pub fn cached_state(cache: &Path, manifest: &Manifest) -> Cached {
     }
 }
 
-/// The server's pak in `cache`, downloaded when the cached copy differs;
+/// The server's `source` in `cache`, downloaded when the cached copy differs;
 /// `progress` hears (bytes received, bytes in all) along the way.
 pub fn cached(
+    source: &Source,
     cache: &Path,
     base: &str,
     manifest: &Manifest,
@@ -152,8 +183,8 @@ pub fn cached(
     if sha256_of(&path).as_deref() == Some(manifest.sha256.as_str()) {
         return Ok(path);
     }
-    let failed = |e: String| format!("the server's content pak could not be downloaded ({e})");
-    let url = format!("{base}/rcps/content/{}", manifest.name);
+    let failed = |e: String| format!("the server's {} could not be downloaded ({e})", source.what);
+    let url = format!("{base}/rcps/{}/{}", source.path, manifest.name);
     let pak = download(&url, manifest.size, STALLED, progress).map_err(failed)?;
     let hash = hex(&Sha256::digest(&pak));
     if hash != manifest.sha256 {
@@ -488,12 +519,22 @@ mod tests {
         ];
         let ask = |manifest: &Manifest| {
             let answer: &'static [u8] = serde_json::to_vec(manifest).unwrap().leak();
-            fetch_manifest(&serve(answer, answer.len(), Duration::ZERO))
+            fetch_manifest(&PAK, &serve(answer, answer.len(), Duration::ZERO))
         };
         for manifest in &refused {
             assert!(ask(manifest).unwrap_err().contains("signature"), "{manifest:?}");
         }
         assert_eq!(ask(&ours).unwrap().unwrap().sha256, ours.sha256);
+
+        // The anti-cheat's own signature, not the one of a pak.
+        let mut program = Manifest { name: "AntiCheat.exe".into(), ..ours };
+        for (kind, taken) in [(CONTENT_PAK, false), (ANTI_CHEAT, true)] {
+            let file = File { kind, name: &program.name, size: program.size, sha256: &program.sha256 };
+            program.signature = rcserver_signing::sign(&SECRET, &file);
+            let answer: &'static [u8] = serde_json::to_vec(&program).unwrap().leak();
+            let got = fetch_manifest(&PROGRAM, &serve(answer, answer.len(), Duration::ZERO));
+            assert_eq!(got.is_ok(), taken, "{got:?}");
+        }
     }
 
     #[test]
@@ -503,7 +544,7 @@ mod tests {
         std::fs::write(cache.join("RogueServer_P.pak"), b"pak").unwrap();
         let manifest = manifest_of(b"pak");
         // No server at this address: the cached copy must do.
-        let got = cached(&cache, "http://127.0.0.1:9", &manifest, |_, _| {}).unwrap();
+        let got = cached(&PAK, &cache, "http://127.0.0.1:9", &manifest, |_, _| {}).unwrap();
         assert_eq!(got, cache.join("RogueServer_P.pak"));
         let state = cached_state(&cache, &manifest);
         assert!(state.current);
@@ -511,7 +552,7 @@ mod tests {
         // The server's pak changed: the cached copy is no longer current.
         let update = manifest_of(b"pak v2");
         assert!(!cached_state(&cache, &update).current);
-        assert!(cached(&cache, "http://127.0.0.1:9", &update, |_, _| {}).is_err());
+        assert!(cached(&PAK, &cache, "http://127.0.0.1:9", &update, |_, _| {}).is_err());
         let _ = std::fs::remove_dir_all(&cache);
     }
 
@@ -539,7 +580,7 @@ mod tests {
         // power went out before the disk had them.
         std::fs::write(cache.join("RogueServer_P.pak"), [0u8; 3]).unwrap();
         std::fs::write(cache.join("RogueServer_P.sha256"), &manifest.sha256).unwrap();
-        let got = cached(&cache, &serve(b"pak", 3, Duration::ZERO), &manifest, |_, _| {}).unwrap();
+        let got = cached(&PAK, &cache, &serve(b"pak", 3, Duration::ZERO), &manifest, |_, _| {}).unwrap();
         assert_eq!(std::fs::read(got).unwrap(), b"pak");
         assert_eq!(files(&cache), ["RogueServer_P.pak", "RogueServer_P.sha256"]);
         let _ = std::fs::remove_dir_all(&cache);
@@ -548,9 +589,9 @@ mod tests {
     #[test]
     fn a_download_cut_in_the_middle_leaves_nothing() {
         let cache = folder("cut");
-        let cut = cached(&cache, &serve(b"pa", 3, Duration::ZERO), &manifest_of(b"pak"), |_, _| {});
+        let cut = cached(&PAK, &cache, &serve(b"pa", 3, Duration::ZERO), &manifest_of(b"pak"), |_, _| {});
         assert!(cut.unwrap_err().contains("could not be downloaded"));
-        let other = cached(&cache, &serve(b"kap", 3, Duration::ZERO), &manifest_of(b"pak"), |_, _| {});
+        let other = cached(&PAK, &cache, &serve(b"kap", 3, Duration::ZERO), &manifest_of(b"pak"), |_, _| {});
         assert!(other.unwrap_err().contains("damaged"));
         assert!(files(&cache).is_empty());
         let _ = std::fs::remove_dir_all(&cache);
@@ -568,7 +609,7 @@ mod tests {
     #[test]
     fn a_pak_larger_than_a_server_takes_is_refused() {
         let answer = br#"{"name":"RogueServer_P.pak","size":1152921504606846976,"sha256":"00"}"#;
-        let refused = fetch_manifest(&serve(answer, answer.len(), Duration::ZERO));
+        let refused = fetch_manifest(&PAK, &serve(answer, answer.len(), Duration::ZERO));
         assert_eq!(refused.unwrap_err(), "the server's content pak is too large");
     }
 

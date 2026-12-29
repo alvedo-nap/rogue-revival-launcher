@@ -6,6 +6,7 @@
 //! (its new items) goes in a folder only the games it starts read
 //! ([`saved`]): the game's own install is left as it is.
 
+mod anticheat;
 mod bindings;
 mod content;
 mod files;
@@ -302,6 +303,13 @@ fn start_steam() -> Result<(), String> {
     game::start_steam()
 }
 
+/// The server's anti-cheat in the launcher's cache; none: it has none.
+fn fetch_anticheat(app: &tauri::AppHandle, base: &str) -> Result<Option<PathBuf>, String> {
+    let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let _one = DOWNLOADING.lock().unwrap_or_else(|e| e.into_inner());
+    anticheat::fetch(&cache, base)
+}
+
 /// How far a content download got.
 #[derive(Clone, Serialize)]
 struct Progress {
@@ -314,7 +322,7 @@ struct Progress {
 fn fetch_pak(app: &tauri::AppHandle, base: &str, manifest: &content::Manifest) -> Result<PathBuf, String> {
     let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
     let _one = DOWNLOADING.lock().unwrap_or_else(|e| e.into_inner());
-    content::cached(&cache, base, manifest, |received, total| {
+    content::cached(&content::PAK, &cache, base, manifest, |received, total| {
         let _ = app.emit("content-progress", Progress { received, total });
     })
 }
@@ -336,10 +344,11 @@ async fn play(app: tauri::AppHandle, game_path: Option<String>, address: String)
         }
         let info = server::fetch_info(&base)?;
         let paks = content::paks_dir(&exe).ok_or("bad game path")?;
-        let pak = match content::fetch_manifest(&base)? {
+        let pak = match content::fetch_manifest(&content::PAK, &base)? {
             Some(manifest) => Some(fetch_pak(&app, &base, &manifest)?),
             None => None,
         };
+        let anticheat = fetch_anticheat(&app, &base)?;
         // The tunnel first, so the relay knows it by the time a game hosts.
         // Without it the game still plays; only the matches this player
         // hosts would need their port open.
@@ -371,7 +380,18 @@ async fn play(app: tauri::AppHandle, game_path: Option<String>, address: String)
         }
         content::remove_old(&paks);
         let launch = game::Launch { bindings };
-        let pid = game::launch(&exe, &base, &info.game_build, &launch)?;
+        let pid = match &anticheat {
+            Some(program) => {
+                let order = anticheat::Order {
+                    exe: &exe,
+                    server: &base,
+                    build: &info.game_build,
+                    bindings: launch.bindings.as_deref(),
+                };
+                anticheat::start(program, &order)?
+            }
+            None => game::launch(&exe, &base, &info.game_build, &launch)?,
+        };
         let now = content::now_secs();
         track(&app, Instance { pid, server: base, name: info.name.clone(), started_at: now, last_seen: now });
         Ok(pid)
@@ -416,7 +436,7 @@ fn content_state_of(app: &tauri::AppHandle, manifest: Option<content::Manifest>)
 async fn content_state(app: tauri::AppHandle, address: String) -> Result<ContentState, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = server::base_url(&address)?;
-        let manifest = content::fetch_manifest(&base)?;
+        let manifest = content::fetch_manifest(&content::PAK, &base)?;
         content_state_of(&app, manifest)
     })
     .await
@@ -429,7 +449,7 @@ async fn content_state(app: tauri::AppHandle, address: String) -> Result<Content
 async fn download_content(app: tauri::AppHandle, address: String) -> Result<ContentState, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = server::base_url(&address)?;
-        let manifest = content::fetch_manifest(&base)?;
+        let manifest = content::fetch_manifest(&content::PAK, &base)?;
         if let Some(manifest) = &manifest {
             fetch_pak(&app, &base, manifest)?;
         }
